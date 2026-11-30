@@ -1,0 +1,1193 @@
+diff --cc electron/main.ts
+index d1a7220,6124cd4..0000000
+--- a/electron/main.ts
++++ b/electron/main.ts
+@@@ -272,7 -272,9 +272,13 @@@ function serveStaticFile(filePath: stri
+          res.end();
+          return;
+        }
+++<<<<<<< HEAD
+ +      fs.createReadStream(filePath, { start, end }).pipe(res);
+++=======
++       const rangeStream = fs.createReadStream(filePath, { start, end });
++       res.on('close', () => rangeStream.destroy());
++       rangeStream.pipe(res);
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+        return;
+      }
+    }
+@@@ -287,7 -289,9 +293,13 @@@
+      res.end();
+      return;
+    }
+++<<<<<<< HEAD
+ +  fs.createReadStream(filePath).pipe(res);
+++=======
++   const stream = fs.createReadStream(filePath);
++   res.on('close', () => stream.destroy());
++   stream.pipe(res);
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+  }
+  
+  /**
+diff --cc server.ts
+index 4f19d69,4baf4f3..0000000
+--- a/server.ts
++++ b/server.ts
+@@@ -1,308 -1,327 +1,636 @@@
+ +import express from "express";
+ +import fs from "fs";
+ +import path from "path";
+ +import { fileURLToPath } from "url";
+ +
+ +const __dirname = path.dirname(fileURLToPath(import.meta.url));
+ +const PORT = Number(process.env.PORT) || 3000;
+ +
+ +interface MeteoApiObservation {
+ +  timestamp: string;
+ +  latitude: number;
+ +  longitude: number;
+ +  windSpeedMs: number;
+ +  windDirectionDeg: number;
+ +  temperatureC: number;
+ +  pressureHpa: number;
+ +  humidityPct: number;
+ +  precipitationMmh: number;
+ +  source: string;
+ +  stationName: string;
+ +  cached: boolean;
+ +  stale?: boolean;
+ +}
+ +
+ +interface WindHistorySample {
+ +  timestamp: string;
+ +  windSpeedMs: number;
+ +  windDirectionDeg: number;
+ +}
+ +
+ +const currentCache = new Map<string, { value: MeteoApiObservation; expiresAt: number }>();
+ +const historyCache = new Map<
+ +  string,
+ +  { value: { source: string; samples: WindHistorySample[] }; expiresAt: number }
+ +>();
+ +
+ +const CURRENT_TTL_MS = 5 * 60 * 1000;
+ +const HISTORY_TTL_MS = 30 * 60 * 1000;
+ +
+ +function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+ +  const r = 6371;
+ +  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+ +  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+ +  const a =
+ +    Math.sin(dLat / 2) ** 2 +
+ +    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+ +  return 2 * r * Math.asin(Math.sqrt(a));
+ +}
+ +
+ +function pickNumber(obj: Record<string, unknown>, keys: string[], fallback?: number): number {
+ +  for (const key of keys) {
+ +    const val = obj[key];
+ +    if (typeof val === "number" && Number.isFinite(val)) return val;
+ +    if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) {
+ +      return Number(val);
+ +    }
+ +  }
+ +  if (fallback !== undefined) return fallback;
+ +  throw new Error(`╨Ю╤В╤Б╤Г╤В╤Б╤В╨▓╤Г╨╡╤В ╤З╨╕╤Б╨╗╨╛╨▓╨╛╨╡ ╨┐╨╛╨╗╨╡: ${keys.join("/")}`);
+ +}
+ +
+ +async function fetchUzhydromet(lat: number, lon: number): Promise<MeteoApiObservation> {
+ +  const resp = await fetch("https://data.meteo.uz/api/v1/weather/current", {
+ +    headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
+ +    signal: AbortSignal.timeout(4500),
+ +  });
+ +  if (!resp.ok) {
+ +    throw new Error(`Uzhydromet HTTP ${resp.status}`);
+ +  }
+ +  const raw: unknown = await resp.json();
+ +  const list = Array.isArray(raw)
+ +    ? raw
+ +    : typeof raw === "object" && raw !== null && Array.isArray((raw as { data?: unknown }).data)
+ +      ? (raw as { data: unknown[] }).data
+ +      : [raw];
+ +
+ +  let best: Record<string, unknown> | null = null;
+ +  let bestDist = Infinity;
+ +
+ +  for (const item of list) {
+ +    if (!item || typeof item !== "object") continue;
+ +    const rec = item as Record<string, unknown>;
+ +    const sLat = pickNumber(rec, ["lat", "latitude"], NaN);
+ +    const sLon = pickNumber(rec, ["lon", "longitude"], NaN);
+ +    const dist =
+ +      Number.isFinite(sLat) && Number.isFinite(sLon) ? haversineKm(lat, lon, sLat, sLon) : 0;
+ +    if (!best || dist < bestDist) {
+ +      best = rec;
+ +      bestDist = dist;
+ +    }
+ +  }
+ +
+ +  if (!best) throw new Error("╨Я╤Г╤Б╤В╨╛╨╣ ╨╛╤В╨▓╨╡╤В Uzhydromet");
+ +
+ +  return {
+ +    timestamp: String(best.timestamp ?? best.date ?? new Date().toISOString()),
+ +    latitude: pickNumber(best, ["lat", "latitude"], lat),
+ +    longitude: pickNumber(best, ["lon", "longitude"], lon),
+ +    windSpeedMs: Math.max(0, pickNumber(best, ["wind_speed", "windSpeed", "wind"], 4)),
+ +    windDirectionDeg: ((pickNumber(best, ["wind_direction", "windDirection", "wind_dir"], 90) % 360) + 360) % 360,
+ +    temperatureC: pickNumber(best, ["temperature", "temp", "t"], 20),
+ +    pressureHpa: pickNumber(best, ["pressure", "surface_pressure"], 1013),
+ +    humidityPct: pickNumber(best, ["humidity", "relative_humidity"], 45),
+ +    precipitationMmh: Math.max(0, pickNumber(best, ["precipitation", "rain"], 0)),
+ +    source: "data.meteo.uz",
+ +    stationName: String(best.station_name ?? best.station ?? best.city ?? "Uzhydromet Station"),
+ +    cached: false,
+ +  };
+ +}
+ +
+ +async function fetchOpenMeteoCurrent(lat: number, lon: number): Promise<MeteoApiObservation> {
+ +  const url =
+ +    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+ +    `&current=temperature_2m,relative_humidity_2m,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m` +
+ +    `&wind_speed_unit=ms&timezone=UTC`;
+ +  const resp = await fetch(url, {
+ +    headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
+ +    signal: AbortSignal.timeout(7000),
+ +  });
+ +  if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
+ +  const payload = (await resp.json()) as {
+ +    latitude?: number;
+ +    longitude?: number;
+ +    current: {
+ +      time: string;
+ +      temperature_2m: number;
+ +      relative_humidity_2m: number;
+ +      precipitation: number;
+ +      surface_pressure: number;
+ +      wind_speed_10m: number;
+ +      wind_direction_10m: number;
+ +    };
+ +  };
+ +  const c = payload.current;
+ +  return {
+ +    timestamp: c.time,
+ +    latitude: payload.latitude ?? lat,
+ +    longitude: payload.longitude ?? lon,
+ +    windSpeedMs: Math.max(0, c.wind_speed_10m),
+ +    windDirectionDeg: ((c.wind_direction_10m % 360) + 360) % 360,
+ +    temperatureC: c.temperature_2m,
+ +    pressureHpa: c.surface_pressure,
+ +    humidityPct: c.relative_humidity_2m,
+ +    precipitationMmh: Math.max(0, c.precipitation ?? 0),
+ +    source: "open-meteo.com",
+ +    stationName: "Jizzakh / Tuzkan Grid",
+ +    cached: false,
+ +  };
+ +}
+ +
+ +async function fetchOpenMeteoHistory(
+ +  lat: number,
+ +  lon: number,
+ +  days: number,
+ +): Promise<{ source: string; samples: WindHistorySample[] }> {
+ +  const end = new Date();
+ +  end.setUTCDate(end.getUTCDate() - 1);
+ +  const start = new Date(end.getTime() - Math.max(1, days - 1) * 86400_000);
+ +  const startStr = start.toISOString().slice(0, 10);
+ +  const endStr = end.toISOString().slice(0, 10);
+ +  const url =
+ +    `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}` +
+ +    `&start_date=${startStr}&end_date=${endStr}&hourly=wind_speed_10m,wind_direction_10m` +
+ +    `&wind_speed_unit=ms&timezone=Asia%2FTashkent`;
+ +  const resp = await fetch(url, {
+ +    headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
+ +    signal: AbortSignal.timeout(8000),
+ +  });
+ +  if (!resp.ok) throw new Error(`Open-Meteo Archive HTTP ${resp.status}`);
+ +  const payload = (await resp.json()) as {
+ +    hourly: {
+ +      time: string[];
+ +      wind_speed_10m: (number | null)[];
+ +      wind_direction_10m: (number | null)[];
+ +    };
+ +  };
+ +  const samples: WindHistorySample[] = [];
+ +  const { time, wind_speed_10m, wind_direction_10m } = payload.hourly;
+ +  for (let i = 0; i < time.length; i++) {
+ +    const s = wind_speed_10m[i];
+ +    const d = wind_direction_10m[i];
+ +    if (s !== null && s !== undefined && d !== null && d !== undefined) {
+ +      samples.push({
+ +        timestamp: time[i]!,
+ +        windSpeedMs: Math.max(0, s),
+ +        windDirectionDeg: ((d % 360) + 360) % 360,
+ +      });
+ +    }
+ +  }
+ +  return { source: "open-meteo-archive", samples };
+ +}
+ +
+ +async function startServer() {
+ +  const app = express();
+ +
+ +  // ╨а╨╡╨┤╨╕╤А╨╡╨║╤В /vr-tour (╨▒╨╡╨╖ ╤Б╨╗╤Н╤И╨░) -> /vr-tour/, ╤З╤В╨╛╨▒╤Л ╨╛╤В╨╜╨╛╤Б╨╕╤В╨╡╨╗╤М╨╜╤Л╨╣ BASE_URL ('./') ╨▓╤Б╨╡╨│╨┤╨░ ╤А╨░╨╖╤А╨╡╤И╨░╨╗ ./assembly.glb ╨▓ /vr-tour/assembly.glb
+ +  app.get("/vr-tour", (req, res) => {
+ +    const queryIdx = req.originalUrl.indexOf("?");
+ +    const search = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : "";
+ +    res.redirect(302, `/vr-tour/${search}`);
+ +  });
+ +
+ +  // ╨У╨░╤А╨░╨╜╤В╨╕╤А╨╛╨▓╨░╨╜╨╜╨░╤П ╤А╨░╨╖╨┤╨░╤З╨░ CAD-╤Б╨▒╨╛╤А╨║╨╕ assembly.glb ╤Б ╨┐╨╛╨┤╨┤╨╡╤А╨╢╨║╨╛╨╣ Range-╨╖╨░╨┐╤А╨╛╤Б╨╛╨▓ ╨╕ fallback-╨┐╤Г╤В╤П╨╝╨╕
+ +  app.get(["/vr-tour/assembly.glb", "/assembly.glb"], (_req, res, next) => {
+ +    const candidatePaths = [
+ +      path.resolve(__dirname, "public", "vr-tour", "assembly.glb"),
+ +      path.resolve(__dirname, "dist", "vr-tour", "assembly.glb"),
+ +      path.resolve(__dirname, "vr-tour-app", "public", "assembly.glb"),
+ +      path.resolve(__dirname, "public", "assembly.glb"),
+ +    ];
+ +    for (const filePath of candidatePaths) {
+ +      if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
+ +        res.setHeader("Content-Type", "model/gltf-binary");
+ +        res.setHeader("Cache-Control", "public, max-age=3600");
+ +        res.sendFile(filePath);
+ +        return;
+ +      }
+ +    }
+ +    next();
+ +  });
+ +
+ +  // ╨Ь╨╡╤В╨╡╨╛╤А╨╛╨╗╨╛╨│╨╕╤З╨╡╤Б╨║╨╕╨╣ API AURA-RAD (Uzhydromet + Open-Meteo ╤Б ╨║╤Н╤И╨╕╤А╨╛╨▓╨░╨╜╨╕╨╡╨╝)
+ +  app.get("/api/meteo", async (req, res) => {
+ +    const mode = String(req.query.mode ?? "current");
+ +    const lat = Number(req.query.lat ?? "40.584");
+ +    const lon = Number(req.query.lon ?? "67.351");
+ +    const refresh = req.query.refresh === "1";
+ +
+ +    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+ +      res.status(400).json({ error: "Invalid lat/lon" });
+ +      return;
+ +    }
+ +
+ +    if (mode === "history") {
+ +      const days = Math.min(90, Math.max(3, Number(req.query.days ?? "30")));
+ +      const key = `${lat.toFixed(2)},${lon.toFixed(2)},${days}`;
+ +      const now = Date.now();
+ +      const cached = historyCache.get(key);
+ +      if (!refresh && cached && cached.expiresAt > now) {
+ +        res.json({ ...cached.value, cached: true });
+ +        return;
+ +      }
+ +      try {
+ +        const data = await fetchOpenMeteoHistory(lat, lon, days);
+ +        historyCache.set(key, { value: data, expiresAt: now + HISTORY_TTL_MS });
+ +        res.json({ ...data, cached: false });
+ +      } catch (err) {
+ +        if (cached) {
+ +          res.json({ ...cached.value, cached: true, stale: true });
+ +          return;
+ +        }
+ +        res.status(502).json({
+ +          error: err instanceof Error ? err.message : "Failed to load wind history",
+ +        });
+ +      }
+ +      return;
+ +    }
+ +
+ +    const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+ +    const now = Date.now();
+ +    const cached = currentCache.get(key);
+ +    if (!refresh && cached && cached.expiresAt > now) {
+ +      res.json({ ...cached.value, cached: true });
+ +      return;
+ +    }
+ +    try {
+ +      let obs: MeteoApiObservation;
+ +      try {
+ +        obs = await fetchUzhydromet(lat, lon);
+ +      } catch {
+ +        obs = await fetchOpenMeteoCurrent(lat, lon);
+ +      }
+ +      currentCache.set(key, { value: obs, expiresAt: now + CURRENT_TTL_MS });
+ +      res.json(obs);
+ +    } catch (err) {
+ +      if (cached) {
+ +        res.json({ ...cached.value, cached: true, stale: true });
+ +        return;
+ +      }
+ +      res.status(502).json({
+ +        error: err instanceof Error ? err.message : "Failed to fetch live weather",
+ +      });
+ +    }
+ +  });
+ +
+ +  if (process.env.NODE_ENV !== "production") {
+ +    const { createServer: createViteServer } = await import("vite");
+ +    const vite = await createViteServer({
+ +      server: { middlewareMode: true },
+ +      appType: "spa",
+ +    });
+ +    app.use(vite.middlewares);
+ +  } else {
+ +    const distDir = path.resolve(__dirname, "dist");
+ +    if (fs.existsSync(distDir)) {
+ +      app.use(express.static(distDir));
+ +      app.get("*", (_req, res) => {
+ +        res.sendFile(path.join(distDir, "index.html"));
+ +      });
+ +    }
+ +  }
+ +
+ +  app.listen(PORT, "0.0.0.0", () => {
+ +    console.log(`AURA-RAD + VR Tour server listening on http://0.0.0.0:${PORT}`);
+ +  });
+ +}
+ +
+ +void startServer();
+++
++ import express from "express";
++ import fs from "fs";
++ import os from "os";
++ import path from "path";
++ import { fileURLToPath } from "url";
++ 
++ const __dirname = path.dirname(fileURLToPath(import.meta.url));
++ const PORT = Number(process.env.PORT) || 3000;
++ 
++ interface MeteoApiObservation {
++   timestamp: string;
++   latitude: number;
++   longitude: number;
++   windSpeedMs: number;
++   windDirectionDeg: number;
++   temperatureC: number;
++   pressureHpa: number;
++   humidityPct: number;
++   precipitationMmh: number;
++   source: string;
++   stationName: string;
++   cached: boolean;
++   stale?: boolean;
++ }
++ 
++ interface WindHistorySample {
++   timestamp: string;
++   windSpeedMs: number;
++   windDirectionDeg: number;
++ }
++ 
++ const currentCache = new Map<string, { value: MeteoApiObservation; expiresAt: number }>();
++ const historyCache = new Map<
++   string,
++   { value: { source: string; samples: WindHistorySample[] }; expiresAt: number }
++ >();
++ 
++ const CURRENT_TTL_MS = 5 * 60 * 1000;
++ const HISTORY_TTL_MS = 30 * 60 * 1000;
++ 
++ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
++   const r = 6371;
++   const dLat = ((lat2 - lat1) * Math.PI) / 180;
++   const dLon = ((lon2 - lon1) * Math.PI) / 180;
++   const a =
++     Math.sin(dLat / 2) ** 2 +
++     Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
++   return 2 * r * Math.asin(Math.sqrt(a));
++ }
++ 
++ function pickNumber(obj: Record<string, unknown>, keys: string[], fallback?: number): number {
++   for (const key of keys) {
++     const val = obj[key];
++     if (typeof val === "number" && Number.isFinite(val)) return val;
++     if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) {
++       return Number(val);
++     }
++   }
++   if (fallback !== undefined) return fallback;
++   throw new Error(`╨Ю╤В╤Б╤Г╤В╤Б╤В╨▓╤Г╨╡╤В ╤З╨╕╤Б╨╗╨╛╨▓╨╛╨╡ ╨┐╨╛╨╗╨╡: ${keys.join("/")}`);
++ }
++ 
++ async function fetchUzhydromet(lat: number, lon: number): Promise<MeteoApiObservation> {
++   const resp = await fetch("https://data.meteo.uz/api/v1/weather/current", {
++     headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
++     signal: AbortSignal.timeout(4500),
++   });
++   if (!resp.ok) {
++     throw new Error(`Uzhydromet HTTP ${resp.status}`);
++   }
++   const raw: unknown = await resp.json();
++   const list = Array.isArray(raw)
++     ? raw
++     : typeof raw === "object" && raw !== null && Array.isArray((raw as { data?: unknown }).data)
++       ? (raw as { data: unknown[] }).data
++       : [raw];
++ 
++   let best: Record<string, unknown> | null = null;
++   let bestDist = Infinity;
++ 
++   for (const item of list) {
++     if (!item || typeof item !== "object") continue;
++     const rec = item as Record<string, unknown>;
++     const sLat = pickNumber(rec, ["lat", "latitude"], NaN);
++     const sLon = pickNumber(rec, ["lon", "longitude"], NaN);
++     const dist =
++       Number.isFinite(sLat) && Number.isFinite(sLon) ? haversineKm(lat, lon, sLat, sLon) : 0;
++     if (!best || dist < bestDist) {
++       best = rec;
++       bestDist = dist;
++     }
++   }
++ 
++   if (!best) throw new Error("╨Я╤Г╤Б╤В╨╛╨╣ ╨╛╤В╨▓╨╡╤В Uzhydromet");
++ 
++   return {
++     timestamp: String(best.timestamp ?? best.date ?? new Date().toISOString()),
++     latitude: pickNumber(best, ["lat", "latitude"], lat),
++     longitude: pickNumber(best, ["lon", "longitude"], lon),
++     windSpeedMs: Math.max(0, pickNumber(best, ["wind_speed", "windSpeed", "wind"], 4)),
++     windDirectionDeg: ((pickNumber(best, ["wind_direction", "windDirection", "wind_dir"], 90) % 360) + 360) % 360,
++     temperatureC: pickNumber(best, ["temperature", "temp", "t"], 20),
++     pressureHpa: pickNumber(best, ["pressure", "surface_pressure"], 1013),
++     humidityPct: pickNumber(best, ["humidity", "relative_humidity"], 45),
++     precipitationMmh: Math.max(0, pickNumber(best, ["precipitation", "rain"], 0)),
++     source: "data.meteo.uz",
++     stationName: String(best.station_name ?? best.station ?? best.city ?? "Uzhydromet Station"),
++     cached: false,
++   };
++ }
++ 
++ async function fetchOpenMeteoCurrent(lat: number, lon: number): Promise<MeteoApiObservation> {
++   const url =
++     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
++     `&current=temperature_2m,relative_humidity_2m,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m` +
++     `&wind_speed_unit=ms&timezone=UTC`;
++   const resp = await fetch(url, {
++     headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
++     signal: AbortSignal.timeout(7000),
++   });
++   if (!resp.ok) throw new Error(`Open-Meteo HTTP ${resp.status}`);
++   const payload = (await resp.json()) as {
++     latitude?: number;
++     longitude?: number;
++     current: {
++       time: string;
++       temperature_2m: number;
++       relative_humidity_2m: number;
++       precipitation: number;
++       surface_pressure: number;
++       wind_speed_10m: number;
++       wind_direction_10m: number;
++     };
++   };
++   const c = payload.current;
++   return {
++     timestamp: c.time,
++     latitude: payload.latitude ?? lat,
++     longitude: payload.longitude ?? lon,
++     windSpeedMs: Math.max(0, c.wind_speed_10m),
++     windDirectionDeg: ((c.wind_direction_10m % 360) + 360) % 360,
++     temperatureC: c.temperature_2m,
++     pressureHpa: c.surface_pressure,
++     humidityPct: c.relative_humidity_2m,
++     precipitationMmh: Math.max(0, c.precipitation ?? 0),
++     source: "open-meteo.com",
++     stationName: "Jizzakh / Tuzkan Grid",
++     cached: false,
++   };
++ }
++ 
++ async function fetchOpenMeteoHistory(
++   lat: number,
++   lon: number,
++   days: number,
++ ): Promise<{ source: string; samples: WindHistorySample[] }> {
++   const end = new Date();
++   end.setUTCDate(end.getUTCDate() - 1);
++   const start = new Date(end.getTime() - Math.max(1, days - 1) * 86400_000);
++   const startStr = start.toISOString().slice(0, 10);
++   const endStr = end.toISOString().slice(0, 10);
++   const url =
++     `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}` +
++     `&start_date=${startStr}&end_date=${endStr}&hourly=wind_speed_10m,wind_direction_10m` +
++     `&wind_speed_unit=ms&timezone=Asia%2FTashkent`;
++   const resp = await fetch(url, {
++     headers: { Accept: "application/json", "User-Agent": "AURA-RAD-Server/1.0" },
++     signal: AbortSignal.timeout(8000),
++   });
++   if (!resp.ok) throw new Error(`Open-Meteo Archive HTTP ${resp.status}`);
++   const payload = (await resp.json()) as {
++     hourly: {
++       time: string[];
++       wind_speed_10m: (number | null)[];
++       wind_direction_10m: (number | null)[];
++     };
++   };
++   const samples: WindHistorySample[] = [];
++   const { time, wind_speed_10m, wind_direction_10m } = payload.hourly;
++   for (let i = 0; i < time.length; i++) {
++     const s = wind_speed_10m[i];
++     const d = wind_direction_10m[i];
++     if (s !== null && s !== undefined && d !== null && d !== undefined) {
++       samples.push({
++         timestamp: time[i]!,
++         windSpeedMs: Math.max(0, s),
++         windDirectionDeg: ((d % 360) + 360) % 360,
++       });
++     }
++   }
++   return { source: "open-meteo-archive", samples };
++ }
++ 
++ async function startServer() {
++   const app = express();
++ 
++   // ╨а╨╡╨┤╨╕╤А╨╡╨║╤В /vr-tour (╨▒╨╡╨╖ ╤Б╨╗╤Н╤И╨░) -> /vr-tour/, ╤З╤В╨╛╨▒╤Л ╨╛╤В╨╜╨╛╤Б╨╕╤В╨╡╨╗╤М╨╜╤Л╨╣ BASE_URL ('./') ╨▓╤Б╨╡╨│╨┤╨░ ╤А╨░╨╖╤А╨╡╤И╨░╨╗ ./assembly.glb ╨▓ /vr-tour/assembly.glb
++   app.get("/vr-tour", (req, res) => {
++     const queryIdx = req.originalUrl.indexOf("?");
++     const search = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : "";
++     res.redirect(302, `/vr-tour/${search}`);
++   });
++ 
++   // ╨У╨░╤А╨░╨╜╤В╨╕╤А╨╛╨▓╨░╨╜╨╜╨░╤П ╤А╨░╨╖╨┤╨░╤З╨░ CAD-╤Б╨▒╨╛╤А╨║╨╕ assembly.glb ╤Б ╨┐╨╛╨┤╨┤╨╡╤А╨╢╨║╨╛╨╣ Range-╨╖╨░╨┐╤А╨╛╤Б╨╛╨▓ ╨╕ fallback-╨┐╤Г╤В╤П╨╝╨╕
++   app.get(["/vr-tour/assembly.glb", "/assembly.glb"], (_req, res, next) => {
++     const candidatePaths = [
++       path.resolve(__dirname, "public", "vr-tour", "assembly.glb"),
++       path.resolve(__dirname, "dist", "vr-tour", "assembly.glb"),
++       path.resolve(__dirname, "vr-tour-app", "public", "assembly.glb"),
++       path.resolve(__dirname, "public", "assembly.glb"),
++     ];
++     for (const filePath of candidatePaths) {
++       if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
++         res.setHeader("Content-Type", "model/gltf-binary");
++         res.setHeader("Cache-Control", "public, max-age=3600");
++         res.sendFile(filePath);
++         return;
++       }
++     }
++     next();
++   });
++ 
++   // ╨Ь╨╡╤В╨╡╨╛╤А╨╛╨╗╨╛╨│╨╕╤З╨╡╤Б╨║╨╕╨╣ API AURA-RAD (Uzhydromet + Open-Meteo ╤Б ╨║╤Н╤И╨╕╤А╨╛╨▓╨░╨╜╨╕╨╡╨╝)
++   app.get("/api/meteo", async (req, res) => {
++     const mode = String(req.query.mode ?? "current");
++     const lat = Number(req.query.lat ?? "40.584");
++     const lon = Number(req.query.lon ?? "67.351");
++     const refresh = req.query.refresh === "1";
++ 
++     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
++       res.status(400).json({ error: "Invalid lat/lon" });
++       return;
++     }
++ 
++     if (mode === "history") {
++       const days = Math.min(90, Math.max(3, Number(req.query.days ?? "30")));
++       const key = `${lat.toFixed(2)},${lon.toFixed(2)},${days}`;
++       const now = Date.now();
++       const cached = historyCache.get(key);
++       if (!refresh && cached && cached.expiresAt > now) {
++         res.json({ ...cached.value, cached: true });
++         return;
++       }
++       try {
++         const data = await fetchOpenMeteoHistory(lat, lon, days);
++         historyCache.set(key, { value: data, expiresAt: now + HISTORY_TTL_MS });
++         res.json({ ...data, cached: false });
++       } catch (err) {
++         if (cached) {
++           res.json({ ...cached.value, cached: true, stale: true });
++           return;
++         }
++         res.status(502).json({
++           error: err instanceof Error ? err.message : "Failed to load wind history",
++         });
++       }
++       return;
++     }
++ 
++     const key = `${lat.toFixed(3)},${lon.toFixed(3)}`;
++     const now = Date.now();
++     const cached = currentCache.get(key);
++     if (!refresh && cached && cached.expiresAt > now) {
++       res.json({ ...cached.value, cached: true });
++       return;
++     }
++     try {
++       let obs: MeteoApiObservation;
++       try {
++         obs = await fetchUzhydromet(lat, lon);
++       } catch {
++         obs = await fetchOpenMeteoCurrent(lat, lon);
++       }
++       currentCache.set(key, { value: obs, expiresAt: now + CURRENT_TTL_MS });
++       res.json(obs);
++     } catch (err) {
++       if (cached) {
++         res.json({ ...cached.value, cached: true, stale: true });
++         return;
++       }
++       res.status(502).json({
++         error: err instanceof Error ? err.message : "Failed to fetch live weather",
++       });
++     }
++   });
++ 
++   if (process.env.NODE_ENV !== "production") {
++     const { createServer: createViteServer } = await import("vite");
++     const vite = await createViteServer({
++       server: { middlewareMode: true },
++       appType: "spa",
++     });
++     app.use(vite.middlewares);
++   } else {
++     const distDir = path.resolve(__dirname, "dist");
++     if (fs.existsSync(distDir)) {
++       app.use(express.static(distDir));
++       app.get("*", (_req, res) => {
++         res.sendFile(path.join(distDir, "index.html"));
++       });
++     }
++   }
++ 
++   const host = process.env.HOST || "0.0.0.0";
++   app.listen(PORT, host, () => {
++     const localUrl = `http://localhost:${PORT}`;
++     const networkUrls: string[] = [];
++     const interfaces = os.networkInterfaces();
++     for (const entries of Object.values(interfaces)) {
++       if (!entries) continue;
++       for (const entry of entries) {
++         const isIpv4 = entry.family === "IPv4" || (entry.family as unknown) === 4;
++         if (isIpv4 && !entry.internal) {
++           networkUrls.push(`http://${entry.address}:${PORT}`);
++         }
++       }
++     }
++ 
++     console.log(`AURA-RAD + VR Tour server is running:`);
++     console.log(`  тЮЬ  Local:   ${localUrl}`);
++     for (const url of networkUrls) {
++       console.log(`  тЮЬ  Network: ${url}`);
++     }
++   });
++ }
++ 
++ void startServer();
+diff --cc vite.config.ts
+index 8f86cd0,f9b1a44..0000000
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@@ -34,6 -34,8 +34,11 @@@ export default defineConfig(() => 
+        },
+      },
+      server: {
+++<<<<<<< HEAD
+++=======
++       host: '0.0.0.0',
++       port: Number(process.env.PORT) || 3000,
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+        // HMR is disabled in AI Studio via DISABLE_HMR env var.
+        // Do not modifyтАФfile watching is disabled to prevent flickering during agent edits.
+        hmr: process.env.DISABLE_HMR !== 'true',
+diff --cc vr-tour-app/src/App.tsx
+index 8142ffd,2a5759e..0000000
+--- a/vr-tour-app/src/App.tsx
++++ b/vr-tour-app/src/App.tsx
+@@@ -1458,7 -1458,9 +1458,13 @@@ export default function App() 
+            {glbStatus.status === 'loading' && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3">
+++<<<<<<< HEAD
+ +                <span className="font-medium">╨Ч╨░╨│╤А╤Г╨╖╨║╨░ CAD-╤Б╨▒╨╛╤А╨║╨╕</span>
+++=======
++                 <span className="font-medium">
++                   {glbStatus.progressPercent >= 100 ? '╨Я╨╛╨┤╨│╨╛╤В╨╛╨▓╨║╨░ CAD-╤Б╨▒╨╛╤А╨║╨╕' : '╨Ч╨░╨│╤А╤Г╨╖╨║╨░ CAD-╤Б╨▒╨╛╤А╨║╨╕'}
++                 </span>
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+                  <span className="mono text-[11px] text-slate-600 dark:text-slate-400">
+                    {glbStatus.progressPercent}% ┬╖ {glbStatus.loadedMB.toFixed(1)} ╨Ь╨С
+                  </span>
+@@@ -1497,7 -1499,7 +1503,11 @@@
+                  <p className="font-medium text-amber-600 dark:text-amber-400">
+                    ╨Ю╤И╨╕╨▒╨║╨░ ╨╖╨░╨│╤А╤Г╨╖╨║╨╕ assembly.glb
+                  </p>
+++<<<<<<< HEAD
+ +                <p className="mt-0.5 truncate text-[11px] text-slate-600 dark:text-slate-400">
+++=======
++                 <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-400">
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+                    {glbStatus.errorMessage || '╨Я╤А╨╛╨▓╨╡╤А╤М╤В╨╡ ╤Д╨░╨╣╨╗ public/assembly.glb'}
+                  </p>
+                </div>
+diff --cc vr-tour-app/src/components/GlbAssemblyModel.tsx
+index fd888e9,46846f9..0000000
+--- a/vr-tour-app/src/components/GlbAssemblyModel.tsx
++++ b/vr-tour-app/src/components/GlbAssemblyModel.tsx
+@@@ -60,13 -60,32 +60,42 @@@ interface GlbAssemblyModelProps 
+    onAnchorsReady?: (anchors: SiteBox3Anchors) => void;
+  }
+  
+++<<<<<<< HEAD
+ +const MODEL_URL = resolveAssetUrl('assembly.glb');
+ +const MODEL_CANDIDATE_URLS = Array.from(
+ +  new Set([MODEL_URL, '/vr-tour/assembly.glb', '/assembly.glb'])
+ +);
+ +const DRACO_DECODER_PATH = resolveAssetUrl('draco/');
+ +const _camWorldPos = new THREE.Vector3();
+ +
+++=======
++ const FALLBACK_TOTAL_BYTES = 57_722_104;
++ const FALLBACK_TOTAL_MB = Number((FALLBACK_TOTAL_BYTES / (1024 * 1024)).toFixed(2));
++ const _camWorldPos = new THREE.Vector3();
++ 
++ function buildModelCandidateUrls(): string[] {
++   const candidates = [
++     resolveAssetUrl('assembly.glb'),
++     './assembly.glb',
++     '/vr-tour/assembly.glb',
++     '/assembly.glb',
++     'assembly.glb',
++   ];
++   return Array.from(new Set(candidates.filter(Boolean)));
++ }
++ 
++ function getResourceBaseForUrl(targetUrl: string): string {
++   try {
++     if (typeof window !== 'undefined' && window.location?.href) {
++       return new URL('./', new URL(targetUrl, window.location.href)).href;
++     }
++   } catch {
++     // fallback below
++   }
++   return resolveAssetUrl('');
++ }
++ 
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+  export function computeCutawayHeight(opacity: number): number {
+    if (opacity >= 0.98) return 60;
+    if (opacity <= 0.5) {
+@@@ -94,6 -113,8 +123,11 @@@ export default function GlbAssemblyMode
+    shellTransparentRef.current = shellTransparent;
+    const energyFlowActiveRef = useRef(energyFlowActive);
+    energyFlowActiveRef.current = energyFlowActive;
+++<<<<<<< HEAD
+++=======
++   const onStatusChangeRef = useRef(onStatusChange);
++   onStatusChangeRef.current = onStatusChange;
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+    const onAnchorsReadyRef = useRef(onAnchorsReady);
+    onAnchorsReadyRef.current = onAnchorsReady;
+    const ritmHallBoxRef = useRef(
+@@@ -174,19 -195,22 +208,37 @@@
+    useEffect(() => {
+      let isDisposed = false;
+      let loadedRoot: THREE.Object3D | null = null;
+++<<<<<<< HEAD
+ +    setLoadedScene(null);
+ +
+++=======
++     const abortController = new AbortController();
++     setLoadedScene(null);
++ 
++     const candidateUrls = buildModelCandidateUrls();
++     const dracoDecoderPath = resolveAssetUrl('draco/');
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+      const loadStartTime = performance.now();
+      let lastLoggedPercent = -10;
+      let downloadDoneTime = 0;
+  
+++<<<<<<< HEAD
+ +    console.info(`[GLB Loader] ЁЯЪА ╨б╤В╨░╤А╤В ╨┐╤А╤П╨╝╨╛╨╣ ╨╖╨░╨│╤А╤Г╨╖╨║╨╕ ╨╝╨╛╨┤╨╡╨╗╨╕: ${MODEL_URL}`);
+ +
+ +    onStatusChange?.({
+ +      status: 'loading',
+ +      progressPercent: 0,
+ +      loadedMB: 0,
+ +      totalMB: 55.05,
+++=======
++     console.info(`[GLB Loader] ЁЯЪА ╨б╤В╨░╤А╤В ╨┐╤А╤П╨╝╨╛╨╣ ╨╖╨░╨│╤А╤Г╨╖╨║╨╕ ╨╝╨╛╨┤╨╡╨╗╨╕: ${candidateUrls[0]}`);
++ 
++     onStatusChangeRef.current?.({
++       status: 'loading',
++       progressPercent: 0,
++       loadedMB: 0,
++       totalMB: FALLBACK_TOTAL_MB,
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+        meshCount: 0,
+        triangleCount: 0,
+        parseTimeMs: 0,
+@@@ -204,23 -228,25 +256,41 @@@
+  
+      const dracoLoader = new DRACOLoader(manager);
+      // ╨Ы╨╛╨║╨░╨╗╤М╨╜╤Л╨╣ ╨╛╤Д╤Д╨╗╨░╨╣╨╜-╨┤╨╡╨║╨╛╨┤╨╡╤А ╨╕╨╖ public/draco/ ╨▓╨╝╨╡╤Б╤В╨╛ ╨▓╨╜╨╡╤И╨╜╨╡╨│╨╛ CDN gstatic.com
+++<<<<<<< HEAD
+ +    dracoLoader.setDecoderPath(DRACO_DECODER_PATH);
+++=======
++     dracoLoader.setDecoderPath(dracoDecoderPath);
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+  
+      const gltfLoader = new GLTFLoader(manager);
+      gltfLoader.setDRACOLoader(dracoLoader);
+  
+++<<<<<<< HEAD
+ +    const onLoadedGltf = (gltf: { scene: THREE.Group }) => {
+ +        if (isDisposed) {
+ +          disposeModelTree(gltf.scene);
+ +          return;
+ +        }
+ +
+++=======
++     const onLoadedGltf = (gltf: { scene: THREE.Group }, actualMB: number) => {
++       if (isDisposed) {
++         disposeModelTree(gltf.scene);
++         return;
++       }
++ 
++       try {
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+          const parseEndTime = performance.now();
+          const parseTimeMs =
+            downloadDoneTime > 0 ? parseEndTime - downloadDoneTime : parseEndTime - loadStartTime;
+  
+          const model = gltf.scene;
+          model.name = 'MainGLBAssembly';
+++<<<<<<< HEAD
+++=======
++         model.visible = true;
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+          // ╨Ю╤В╨║╨╗╤О╤З╨░╨╡╨╝ ╨╡╨╢╨╡╨║╨░╨┤╤А╨╛╨▓╤Л╨╣ ╨╛╨▒╤Е╨╛╨┤ ╨▓╤Б╨╡╨╣ CAD-╨╕╨╡╤А╨░╤А╤Е╨╕╨╕ ╤Б╨╕╤Б╤В╨╡╨╝╨╛╨╣ @pmndrs/pointer-events ╨▓╨╜╤Г╤В╤А╨╕ VR
+          (model as unknown as { intersectChildren?: boolean }).intersectChildren = false;
+  
+@@@ -1113,89 -1139,237 +1183,322 @@@
+          setLoadedScene(model);
+          invalidate();
+  
+++<<<<<<< HEAD
+ +        onStatusChange?.({
+ +          status: 'loaded',
+ +          progressPercent: 100,
+ +          loadedMB: 55.05,
+ +          totalMB: 55.05,
+++=======
++         const finalMB = actualMB > 0 ? Number(actualMB.toFixed(2)) : FALLBACK_TOTAL_MB;
++         onStatusChangeRef.current?.({
++           status: 'loaded',
++           progressPercent: 100,
++           loadedMB: finalMB,
++           totalMB: finalMB,
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+            meshCount,
+            triangleCount: Math.round(triangleCount),
+            parseTimeMs: Math.round(parseTimeMs),
+          });
+++<<<<<<< HEAD
+ +      };
+ +
+ +    const onProgressGltf = (xhr: ProgressEvent<EventTarget>) => {
+ +        if (isDisposed) return;
+ +
+ +        const loadedMB = xhr.loaded / (1024 * 1024);
+ +        const hasTotal = xhr.lengthComputable && xhr.total > 0;
+ +        const totalMB = hasTotal ? xhr.total / (1024 * 1024) : 55.05;
+ +        const percent = hasTotal
+ +          ? Math.min(100, (xhr.loaded / xhr.total) * 100)
+ +          : Math.min(99, (loadedMB / 55.05) * 100);
+ +
+ +        if (percent - lastLoggedPercent >= 10 || percent >= 100) {
+ +          lastLoggedPercent = percent;
+ +          console.info(
+ +            `[GLB Loader] тП│ ╨Ч╨░╨│╤А╤Г╨╖╨║╨░: ${percent.toFixed(1)}% (${loadedMB.toFixed(2)} ╨Ь╨С / ${totalMB.toFixed(2)} ╨Ь╨С)`
+ +          );
+ +        }
+ +
+ +        if (percent >= 100 && downloadDoneTime === 0) {
+ +          downloadDoneTime = performance.now();
+ +          console.info(
+ +            `[GLB Loader] ЁЯУе ╨д╨░╨╣╨╗ ╨╖╨░╨│╤А╤Г╨╢╨╡╨╜ (${loadedMB.toFixed(2)} ╨Ь╨С) ╨╖╨░ ${((downloadDoneTime - loadStartTime) / 1000).toFixed(2)} ╤Б. ╨Ф╨╡╨║╨╛╨┤╨╕╤А╨╛╨▓╨░╨╜╨╕╨╡...`
+ +          );
+ +        }
+ +
+ +        onStatusChange?.({
+ +          status: 'loading',
+ +          progressPercent: Math.round(percent),
+ +          loadedMB: Number(loadedMB.toFixed(2)),
+ +          totalMB: Number(totalMB.toFixed(2)),
+ +          meshCount: 0,
+ +          triangleCount: 0,
+ +          parseTimeMs: 0,
+ +        });
+ +      };
+ +
+ +    const loadCandidate = (candidateIdx: number) => {
+ +      const targetUrl = MODEL_CANDIDATE_URLS[candidateIdx];
+ +      gltfLoader.load(
+ +        targetUrl,
+ +        onLoadedGltf,
+ +        onProgressGltf,
+ +        (err) => {
+ +          if (isDisposed) return;
+ +          if (candidateIdx + 1 < MODEL_CANDIDATE_URLS.length) {
+ +            const nextUrl = MODEL_CANDIDATE_URLS[candidateIdx + 1];
+ +            console.warn(
+ +              `[GLB Loader] тЪая╕П ╨Ю╤И╨╕╨▒╨║╨░ ╨╖╨░╨│╤А╤Г╨╖╨║╨╕ "${targetUrl}", ╨┐╤А╨╛╨▒╤Г╨╡╨╝ ╤А╨╡╨╖╨╡╤А╨▓╨╜╤Л╨╣ ╨┐╤Г╤В╤М: ${nextUrl}`
+ +            );
+ +            loadCandidate(candidateIdx + 1);
+ +            return;
+ +          }
+ +          const message = err instanceof Error ? err.message : String(err);
+ +          console.warn(`[GLB Loader] тЪая╕П ╨Э╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╨╖╨░╨│╤А╤Г╨╖╨╕╤В╤М "${targetUrl}": ${message}`);
+ +          onStatusChange?.({
+ +            status: 'error',
+ +            progressPercent: 0,
+ +            loadedMB: 0,
+ +            totalMB: 55.05,
+ +            meshCount: 0,
+ +            triangleCount: 0,
+ +            parseTimeMs: 0,
+ +            errorMessage: `╨Э╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╨╖╨░╨│╤А╤Г╨╖╨╕╤В╤М ${MODEL_URL}: ${message}`,
+ +          });
+ +          invalidate();
+ +        }
+ +      );
+ +    };
+ +
+ +    loadCandidate(0);
+ +
+ +    return () => {
+ +      isDisposed = true;
+++=======
++       } catch (err) {
++         const message = err instanceof Error ? err.message : String(err);
++         console.error('[GLB Loader] тЭМ ╨Ю╤И╨╕╨▒╨║╨░ ╨┐╨╛╤Б╤В╨╛╨▒╤А╨░╨▒╨╛╤В╨║╨╕ ╤Б╤Ж╨╡╨╜╤Л assembly.glb:', err);
++         onStatusChangeRef.current?.({
++           status: 'error',
++           progressPercent: 0,
++           loadedMB: 0,
++           totalMB: FALLBACK_TOTAL_MB,
++           meshCount: 0,
++           triangleCount: 0,
++           parseTimeMs: 0,
++           errorMessage: `╨Ю╤И╨╕╨▒╨║╨░ ╨╛╨▒╤А╨░╨▒╨╛╤В╨║╨╕ ╨│╨╡╨╛╨╝╨╡╤В╤А╨╕╨╕ assembly.glb: ${message}`,
++         });
++         invalidate();
++       }
++     };
++ 
++     const reportDownloadProgress = (loadedBytes: number, totalBytes: number, force = false) => {
++       if (isDisposed) return;
++ 
++       const loadedMB = loadedBytes / (1024 * 1024);
++       const effectiveTotal = totalBytes > 0 ? totalBytes : FALLBACK_TOTAL_BYTES;
++       const totalMB = effectiveTotal / (1024 * 1024);
++       const rawPercent = (loadedBytes / effectiveTotal) * 100;
++       const percent = totalBytes > 0 ? Math.min(100, rawPercent) : Math.min(99, rawPercent);
++ 
++       if (force || percent - lastLoggedPercent >= 10 || percent >= 100) {
++         lastLoggedPercent = percent;
++         console.info(
++           `[GLB Loader] тП│ ╨Ч╨░╨│╤А╤Г╨╖╨║╨░: ${percent.toFixed(1)}% (${loadedMB.toFixed(2)} ╨Ь╨С / ${totalMB.toFixed(2)} ╨Ь╨С)`
++         );
++       }
++ 
++       if (percent >= 100 && downloadDoneTime === 0) {
++         downloadDoneTime = performance.now();
++         console.info(
++           `[GLB Loader] ЁЯУе ╨д╨░╨╣╨╗ ╨╖╨░╨│╤А╤Г╨╢╨╡╨╜ (${loadedMB.toFixed(2)} ╨Ь╨С) ╨╖╨░ ${((downloadDoneTime - loadStartTime) / 1000).toFixed(2)} ╤Б. ╨Ф╨╡╨║╨╛╨┤╨╕╤А╨╛╨▓╨░╨╜╨╕╨╡...`
++         );
++       }
++ 
++       onStatusChangeRef.current?.({
++         status: 'loading',
++         progressPercent: Math.round(percent),
++         loadedMB: Number(loadedMB.toFixed(2)),
++         totalMB: Number(totalMB.toFixed(2)),
++         meshCount: 0,
++         triangleCount: 0,
++         parseTimeMs: 0,
++       });
++     };
++ 
++     const fetchCandidateBuffer = async (targetUrl: string): Promise<ArrayBuffer> => {
++       const attemptController = new AbortController();
++       const onParentAbort = () => attemptController.abort();
++       abortController.signal.addEventListener('abort', onParentAbort, { once: true });
++ 
++       let stallTimer: number | null = null;
++       const resetStallWatchdog = () => {
++         if (stallTimer !== null) window.clearTimeout(stallTimer);
++         stallTimer = window.setTimeout(() => {
++           attemptController.abort(new Error(`╨Я╤А╨╡╨▓╤Л╤И╨╡╨╜╨╛ ╨▓╤А╨╡╨╝╤П ╨╛╨╢╨╕╨┤╨░╨╜╨╕╤П ╨╛╤В╨▓╨╡╤В╨░ ╨╛╤В ${targetUrl}`));
++         }, 20000);
++       };
++ 
++       try {
++         resetStallWatchdog();
++         const response = await fetch(targetUrl, {
++           signal: attemptController.signal,
++           cache: 'default',
++         });
++ 
++         if (!response.ok) {
++           throw new Error(`HTTP ${response.status} ${response.statusText}`);
++         }
++ 
++         const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
++         if (contentType.includes('text/html')) {
++           throw new Error(`╨б╨╡╤А╨▓╨╡╤А ╨▓╨╡╤А╨╜╤Г╨╗ HTML ╨▓╨╝╨╡╤Б╤В╨╛ ╨▒╨╕╨╜╨░╤А╨╜╨╛╨│╨╛ GLB (${contentType})`);
++         }
++ 
++         const contentLengthHeader =
++           response.headers.get('x-file-size') || response.headers.get('content-length');
++         const totalBytes = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : 0;
++         const safeTotal = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0;
++ 
++         if (!response.body || typeof response.body.getReader !== 'function') {
++           const buf = await response.arrayBuffer();
++           if (buf.byteLength < 12) {
++             throw new Error(`╨Я╤Г╤Б╤В╨╛╨╣ ╨╕╨╗╨╕ ╨┐╨╛╨▓╤А╨╡╨╢╨┤╤С╨╜╨╜╤Л╨╣ GLB (${buf.byteLength} ╨▒╨░╨╣╤В)`);
++           }
++           const magic = new TextDecoder().decode(new Uint8Array(buf, 0, 4));
++           if (magic !== 'glTF') {
++             throw new Error(`╨Э╨╡╨▓╨╡╤А╨╜╤Л╨╣ ╨╖╨░╨│╨╛╨╗╨╛╨▓╨╛╨║ ╤Д╨░╨╣╨╗╨░ (${magic}) ╨▓╨╝╨╡╤Б╤В╨╛ glTF`);
++           }
++           reportDownloadProgress(buf.byteLength, buf.byteLength, true);
++           return buf;
++         }
++ 
++         const reader = response.body.getReader();
++         const chunks: Uint8Array[] = [];
++         let loadedBytes = 0;
++         let lastUiUpdateMs = 0;
++         let headerChecked = false;
++ 
++         while (true) {
++           resetStallWatchdog();
++           const { done, value } = await reader.read();
++           if (done) break;
++           if (!value || value.byteLength === 0) continue;
++ 
++           if (!headerChecked && loadedBytes + value.byteLength >= 4) {
++             const firstFour = new Uint8Array(4);
++             let filled = 0;
++             for (const c of chunks) {
++               const take = Math.min(4 - filled, c.byteLength);
++               firstFour.set(c.subarray(0, take), filled);
++               filled += take;
++               if (filled >= 4) break;
++             }
++             if (filled < 4) {
++               firstFour.set(value.subarray(0, 4 - filled), filled);
++             }
++             const magic = String.fromCharCode(firstFour[0], firstFour[1], firstFour[2], firstFour[3]);
++             if (magic !== 'glTF') {
++               throw new Error(`╨Я╨╛╨╗╤Г╤З╨╡╨╜ ╨╜╨╡╨║╨╛╤А╤А╨╡╨║╤В╨╜╤Л╨╣ ╤Д╨╛╤А╨╝╨░╤В ╨▓╨╝╨╡╤Б╤В╨╛ glTF ("${magic}")`);
++             }
++             headerChecked = true;
++           }
++ 
++           chunks.push(value);
++           loadedBytes += value.byteLength;
++ 
++           const now = performance.now();
++           if (now - lastUiUpdateMs >= 60) {
++             lastUiUpdateMs = now;
++             reportDownloadProgress(loadedBytes, safeTotal);
++           }
++         }
++ 
++         if (loadedBytes < 12) {
++           throw new Error(`╨б╨╗╨╕╤И╨║╨╛╨╝ ╨╝╨░╨╗╨╡╨╜╤М╨║╨╕╨╣ ╤Д╨░╨╣╨╗ GLB (${loadedBytes} ╨▒╨░╨╣╤В)`);
++         }
++ 
++         reportDownloadProgress(loadedBytes, safeTotal || loadedBytes, true);
++ 
++         const merged = new Uint8Array(loadedBytes);
++         let offset = 0;
++         for (const chunk of chunks) {
++           merged.set(chunk, offset);
++           offset += chunk.byteLength;
++         }
++         return merged.buffer;
++       } finally {
++         if (stallTimer !== null) window.clearTimeout(stallTimer);
++         abortController.signal.removeEventListener('abort', onParentAbort);
++       }
++     };
++ 
++     const runLoadPipeline = async () => {
++       const errors: string[] = [];
++ 
++       for (let i = 0; i < candidateUrls.length; i++) {
++         if (isDisposed || abortController.signal.aborted) return;
++         const targetUrl = candidateUrls[i];
++         try {
++           const buffer = await fetchCandidateBuffer(targetUrl);
++           if (isDisposed || abortController.signal.aborted) return;
++ 
++           const actualMB = buffer.byteLength / (1024 * 1024);
++           // ╨Ф╨░╤С╨╝ React-╨╕╨╜╨┤╨╕╨║╨░╤В╨╛╤А╤Г ╨╛╤В╤А╨╕╤Б╨╛╨▓╨░╤В╤М 100% ╨┐╨╡╤А╨╡╨┤ ╤Б╨╕╨╜╤Е╤А╨╛╨╜╨╜╤Л╨╝ ╨┐╨░╤А╤Б╨╕╨╜╨│╨╛╨╝ GLB
++           await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
++           if (isDisposed || abortController.signal.aborted) return;
++ 
++           const resourceBase = getResourceBaseForUrl(targetUrl);
++           await new Promise<void>((resolve, reject) => {
++             gltfLoader.parse(
++               buffer,
++               resourceBase,
++               (gltf) => {
++                 onLoadedGltf(gltf, actualMB);
++                 resolve();
++               },
++               (parseErr) => {
++                 reject(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
++               }
++             );
++           });
++           return;
++         } catch (err) {
++           if (isDisposed || abortController.signal.aborted) return;
++           const msg = err instanceof Error ? err.message : String(err);
++           errors.push(`${targetUrl}: ${msg}`);
++           if (i + 1 < candidateUrls.length) {
++             console.warn(
++               `[GLB Loader] тЪая╕П ╨Ю╤И╨╕╨▒╨║╨░ ╨╖╨░╨│╤А╤Г╨╖╨║╨╕ "${targetUrl}" (${msg}), ╨┐╤А╨╛╨▒╤Г╨╡╨╝ ╤А╨╡╨╖╨╡╤А╨▓╨╜╤Л╨╣ ╨┐╤Г╤В╤М: ${candidateUrls[i + 1]}`
++             );
++           }
++         }
++       }
++ 
++       if (isDisposed) return;
++       const summary = errors[0] || `╨д╨░╨╣╨╗ ╨╜╨╡╨┤╨╛╤Б╤В╤Г╨┐╨╡╨╜ (${candidateUrls[0]})`;
++       console.warn(`[GLB Loader] тЭМ ╨Э╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╨╖╨░╨│╤А╤Г╨╖╨╕╤В╤М assembly.glb:`, errors);
++       onStatusChangeRef.current?.({
++         status: 'error',
++         progressPercent: 0,
++         loadedMB: 0,
++         totalMB: FALLBACK_TOTAL_MB,
++         meshCount: 0,
++         triangleCount: 0,
++         parseTimeMs: 0,
++         errorMessage: `╨Э╨╡ ╤Г╨┤╨░╨╗╨╛╤Б╤М ╨╖╨░╨│╤А╤Г╨╖╨╕╤В╤М assembly.glb (${summary})`,
++       });
++       invalidate();
++     };
++ 
++     void runLoadPipeline();
++ 
++     return () => {
++       isDisposed = true;
++       abortController.abort();
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+        dracoLoader.dispose();
+        if (loadedRoot) {
+          disposeModelTree(loadedRoot);
+@@@ -1203,7 -1377,7 +1506,11 @@@
+        }
+        setLoadedScene(null);
+      };
+++<<<<<<< HEAD
+ +  }, [targetMaxSize, groundY, cutawayPlane, invalidate, onStatusChange]);
+++=======
++   }, [targetMaxSize, groundY, cutawayPlane, invalidate]);
+++>>>>>>> e8ba90ffc096cc650d3a1f57625a23af5d47e62e
+  
+    if (!loadedScene) return null;
+  

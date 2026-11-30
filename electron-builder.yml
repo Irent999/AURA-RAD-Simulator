@@ -1,0 +1,40 @@
+appId: com.aurarad.desktop
+productName: AURA-RAD Simulator
+copyright: Copyright © 2026 AURA-RAD
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!node_modules/**/*"
+asar: true
+asarUnpack:
+  - dist/vr-tour/assembly.glb
+  - dist/vr-tour/draco/**/*
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-win-${arch}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+linux:
+  target:
+    - dir
+    - AppImage
+  category: Science
+  artifactName: "${productName}-${version}-linux-${arch}.${ext}"
+mac:
+  target:
+    - dmg
+    - dir
+  category: public.app-category.utilities
+  artifactName: "${productName}-${version}-mac-${arch}.${ext}"

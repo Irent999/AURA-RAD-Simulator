@@ -1,0 +1,6 @@
+{
+  "name": "AURA-RAD | Radiological GIS & Reactor VR Tour",
+  "description": "Atmospheric dispersion & radiological dose modeling studio (AURA-RAD) integrated with interactive 1:1 3D/WebXR VR walkthrough of VVER-1000 and RITM-200N reactor units.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

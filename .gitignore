@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+dist-electron/
+release/
+*.glb
+public/assembly.glb
+
+vr-tour-app/public/assembly.glb
+
+public/vr-tour/assembly.glb

@@ -1,0 +1,124 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "1.0.0",
+  "description": "AURA-RAD GIS Plume Modeler & 3D/VR VVER-1000/RITM-200N + MCHS Simulator",
+  "author": "AURA-RAD",
+  "main": "dist-electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
+    "build": "vite build",
+    "build:vr": "npm --prefix vr-tour-app run build",
+    "typecheck:vr": "npm --prefix vr-tour-app run typecheck",
+    "electron:compile": "node scripts/electron-compile.mjs",
+    "electron:dev": "node scripts/electron-dev.mjs",
+    "electron:pack": "npm run build:vr && npm run build && node vr-tour-app/scripts/verify-assembly-glb.mjs && npm run electron:compile && electron-builder --dir",
+    "electron:build": "npm run build:vr && npm run build && node vr-tour-app/scripts/verify-assembly-glb.mjs && npm run electron:compile && electron-builder",
+    "dist": "npm run electron:build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist dist-electron release server.js",
+    "lint": "tsc --noEmit",
+    "verify:glb": "node vr-tour-app/scripts/verify-assembly-glb.mjs",
+    "optimize:glb": "npx -y @gltf-transform/cli optimize vr-tour-app/public/assembly.glb vr-tour-app/public/assembly.opt.glb --compress draco --simplify false --texture-compress webp"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/leaflet": "^1.9.23",
+    "@types/leaflet.heat": "^0.2.5",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "leaflet": "^1.9.4",
+    "leaflet.heat": "^1.0.1",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "react-leaflet": "^5.0.0",
+    "three": "^0.187.0",
+    "vite": "^8.3.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  },
+  "build": {
+    "appId": "com.aurarad.desktop",
+    "productName": "AURA-RAD Simulator",
+    "copyright": "Copyright © 2026 AURA-RAD",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json",
+      "!node_modules/**/*",
+      "!dist/assembly.glb",
+      "!dist/vr-tour/assembly.glb",
+      "!dist/assets/aistudio/**/*.glb"
+    ],
+    "extraResources": [
+      {
+        "from": "vr-tour-app/public/assembly.glb",
+        "to": "assembly.glb"
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/vr-tour/draco/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "linux": {
+      "target": [
+        "dir",
+        "AppImage"
+      ],
+      "category": "Science",
+      "artifactName": "${productName}-${version}-linux-${arch}.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "dir"
+      ],
+      "category": "public.app-category.utilities",
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
+    }
+  }
+}
