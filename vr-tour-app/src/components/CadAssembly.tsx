@@ -17,7 +17,7 @@ import {
 } from '@/utils/optimizeModel';
 import { probeExactFlatFloorAt, refreshWalkableTargets, sampleGroundY } from '@/utils/walkableGround';
 import { findSafeZoneSpawn } from '@/scene/mchsColliders';
-import { REFERENCE_FIRE_TRUCK_HEIGHT_M } from '@/scene/constants';
+import { EYE_HEIGHT_M, METER_TO_SCENE, REFERENCE_FIRE_TRUCK_HEIGHT_M } from '@/scene/constants';
 
 export interface GlbLoadState {
   status: 'loading' | 'loaded' | 'error';
@@ -108,7 +108,6 @@ interface CadAssemblyProps {
   reloadKey: number;
 }
 
-const TARGET_STATION_SIZE = 220; // ед. — нормализованный размах самой застройки АЭС (stationBox)
 const NO_CLIP_CONSTANT = 1e6;
 
 function modelUrls(): string[] {
@@ -599,15 +598,18 @@ function detectReferenceFireTruck(
   return null;
 }
 
-function computeUnitScale(
-  rawStationSize: THREE.Vector3,
-  normScale: number,
+/**
+ * Программный расчёт масштаба по реальным габаритам CAD-сборки (БЕЗ захардкоженных коэффициентов):
+ * 1) эталонная пожарная техника в депо, 2) стандартные единицы CAD (м/дм/см/мм), 3) высота зданий.
+ * Возвращает «сырых» единиц сцены в 1 метре — после приведения сцены этим коэффициентом 1 unit = 1 m.
+ */
+function computeRawUnitsPerMeter(
   cadScene: THREE.Object3D,
   stationBox: THREE.Box3,
   stationSize: THREE.Vector3,
   groundY: number
 ): {
-  unitScale: number;
+  unitsPerMeter: number;
   source: 'ref-truck' | 'metric-cad' | 'building-height';
   refTruckDims: RefTruckDims | null;
   fireDepotPos: THREE.Vector3 | null;
@@ -615,15 +617,15 @@ function computeUnitScale(
   const refTruck = detectReferenceFireTruck(cadScene, stationBox, stationSize, groundY);
   if (refTruck) {
     return {
-      unitScale: refTruck.unitScale,
+      unitsPerMeter: refTruck.unitScale,
       source: 'ref-truck',
       refTruckDims: refTruck.dims,
       fireDepotPos: refTruck.depotPos,
     };
   }
 
-  const rawHoriz = Math.max(rawStationSize.x, rawStationSize.z);
-  const rawHeight = rawStationSize.y;
+  const rawHoriz = Math.max(stationSize.x, stationSize.z);
+  const rawHeight = stationSize.y;
 
   // Проверяем стандартные единицы CAD (м, дм, см, мм) по реалистичным размерам АЭС: 60..850 м в плане и 12..140 м в высоту
   const unitDividers = rawHoriz > 25000 ? [1000, 100, 10, 1] : rawHoriz > 2200 ? [100, 1000, 10, 1] : [1, 10, 100, 1000];
@@ -631,20 +633,21 @@ function computeUnitScale(
     const horizM = rawHoriz / div;
     const heightM = rawHeight / div;
     if (horizM >= 55 && horizM <= 850 && heightM >= 12 && heightM <= 140) {
-      return { unitScale: normScale * div, source: 'metric-cad', refTruckDims: null, fireDepotPos: null };
+      return { unitsPerMeter: div, source: 'metric-cad', refTruckDims: null, fireDepotPos: null };
     }
   }
   for (const div of unitDividers) {
     const horizM = rawHoriz / div;
     if (horizM >= 45 && horizM <= 950) {
-      return { unitScale: normScale * div, source: 'metric-cad', refTruckDims: null, fireDepotPos: null };
+      return { unitsPerMeter: div, source: 'metric-cad', refTruckDims: null, fireDepotPos: null };
     }
   }
 
+  // Резерв: реальная высотная отметка застройки; кламп по габаритам даёт итоговый размах 55..800 м
   const heightSpan = Math.max(stationBox.max.y - groundY, stationSize.y, 10);
   const fallbackScale = THREE.MathUtils.clamp(heightSpan / 52, Math.max(stationSize.x, stationSize.z) / 800, Math.max(stationSize.x, stationSize.z) / 55);
   return {
-    unitScale: fallbackScale,
+    unitsPerMeter: fallbackScale,
     source: 'building-height',
     refTruckDims: null,
     fireDepotPos: null,
@@ -1201,17 +1204,25 @@ export default function CadAssembly({
           const rawWholeBox = computeVisibleBox(cadScene);
           const rawWholeSize = rawWholeBox.getSize(new THREE.Vector3());
           const rawCluster = detectStationClusterAndTerrain(cadScene, rawWholeBox, rawWholeSize);
-          const rawStationSize = rawCluster.stationBox.getSize(new THREE.Vector3());
-          const rawStationCenter = rawCluster.stationBox.getCenter(new THREE.Vector3());
-          const rawStationMax = Math.max(rawStationSize.x, rawStationSize.z, rawStationSize.y, 1e-4);
+          const rawStationBox = rawCluster.stationBox.clone();
+          const rawStationSize = rawStationBox.getSize(new THREE.Vector3());
+          const rawStationCenter = rawStationBox.getCenter(new THREE.Vector3());
+          const rawGroundY = rawCluster.groundY;
 
-          // Нормализуем масштаб вокруг застройки самой АЭС, а центр станции + groundY ставим в (0, 0, 0)
-          const normScale = TARGET_STATION_SIZE / rawStationMax;
-          cadScene.scale.setScalar(normScale);
+          // Масштаб вычисляется программно по габаритам CAD (1 unit = 1 м), без произвольных констант
+          const rawScaleInfo = computeRawUnitsPerMeter(
+            cadScene,
+            rawStationBox,
+            rawStationSize,
+            rawGroundY
+          );
+          const sceneToMeters = 1 / rawScaleInfo.unitsPerMeter; // метров в сырой единице
+          // Приводим сцену к метрам: масштаб + центр станции и groundY в (0, 0, 0)
+          cadScene.scale.setScalar(sceneToMeters);
           cadScene.position.set(
-            -rawStationCenter.x * normScale,
-            -rawCluster.groundY * normScale,
-            -rawStationCenter.z * normScale
+            -rawStationCenter.x * sceneToMeters,
+            -rawGroundY * sceneToMeters,
+            -rawStationCenter.z * sceneToMeters
           );
           cadScene.updateMatrixWorld(true);
 
@@ -1223,16 +1234,25 @@ export default function CadAssembly({
           const stationCenter = stationBox.getCenter(new THREE.Vector3());
           const stationSize = stationBox.getSize(new THREE.Vector3());
 
-          const { unitScale, source: scaleSource, refTruckDims, fireDepotPos } = computeUnitScale(
-            rawStationSize,
-            normScale,
-            cadScene,
-            stationBox,
-            stationSize,
-            groundY
-          );
+          // После приведения к метрам unitScale = METER_TO_SCENE; refTruckDims остаются в метрах
+          const unitScale = METER_TO_SCENE;
+          const scaleSource = rawScaleInfo.source;
+          const refTruckDims = rawScaleInfo.refTruckDims
+            ? {
+                width: rawScaleInfo.refTruckDims.width * sceneToMeters,
+                height: rawScaleInfo.refTruckDims.height * sceneToMeters,
+                length: rawScaleInfo.refTruckDims.length * sceneToMeters,
+              }
+            : null;
+          const fireDepotPos = rawScaleInfo.fireDepotPos
+            ? new THREE.Vector3(
+                rawScaleInfo.fireDepotPos.x * sceneToMeters,
+                rawGroundY * sceneToMeters,
+                rawScaleInfo.fireDepotPos.z * sceneToMeters
+              )
+            : null;
           console.info(
-            `[CAD Scale] unitScale=${unitScale.toFixed(5)} scene/m (${scaleSource}, station=${stationSize.x.toFixed(1)}x${stationSize.z.toFixed(1)}, groundY=${groundY.toFixed(2)}, refTruck=${refTruckDims ? `${refTruckDims.length.toFixed(2)}x${refTruckDims.width.toFixed(2)}x${refTruckDims.height.toFixed(2)}` : 'none'})`
+            `[CAD Scale] 1 unit = 1 m (source=${scaleSource}, unitsPerMeter(raw)=${rawScaleInfo.unitsPerMeter.toFixed(5)}, station=${stationSize.x.toFixed(1)}x${stationSize.z.toFixed(1)} m, groundY=${groundY.toFixed(2)}, refTruck=${refTruckDims ? `${refTruckDims.length.toFixed(2)}x${refTruckDims.width.toFixed(2)}x${refTruckDims.height.toFixed(2)}` : 'none'})`
           );
 
           const colliders = extractBuildingColliders(cadScene, stationSize, unitScale, groundY, stationBox);
