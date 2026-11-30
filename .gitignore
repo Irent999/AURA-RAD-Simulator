@@ -8,7 +8,6 @@ coverage/
 !.env.example
 dist-electron/
 release/
-*.glb
 public/assembly.glb
 
 vr-tour-app/public/assembly.glb
